@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"sort"
 	"sync"
+	"time"
 )
 
 // Scrap Mechanic Steam AppID, used for Proton prefix lookup on Linux.
@@ -80,6 +81,30 @@ func buildUserDirs() []string {
 // Unreadable or missing dirs are skipped silently. Result is sorted.
 func FindUnlockFiles() []string {
 	return findUnlockFilesIn(UserDirs())
+}
+
+// MostRecent returns the path with the newest modification time.
+// Paths that cannot be stat'ed are skipped; if none can be read the first
+// path is returned. Returns "" for empty input.
+func MostRecent(paths []string) string {
+	if len(paths) == 0 {
+		return ""
+	}
+	best := ""
+	var bestTime time.Time
+	for _, p := range paths {
+		st, err := os.Stat(p)
+		if err != nil {
+			continue
+		}
+		if best == "" || st.ModTime().After(bestTime) {
+			best, bestTime = p, st.ModTime()
+		}
+	}
+	if best == "" {
+		return paths[0]
+	}
+	return best
 }
 
 func findUnlockFilesIn(dirs []string) []string {

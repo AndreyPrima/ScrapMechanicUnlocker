@@ -18,8 +18,13 @@ import (
 	"smunlocker/internal/unlock"
 )
 
-// NewWindow builds the minimal unlock window: file row, Unlock + Restore row,
-// and a single inline status line. No popups except the file picker.
+// findFiles is the auto-discovery hook; tests replace it.
+var findFiles = steam.FindUnlockFiles
+
+// NewWindow builds the unlock window: an account picker (shown when several
+// unlock files exist), the file row, the Unlock + Restore row, and a single
+// inline status line. Unlock files can also be dropped onto the window.
+// No popups except the file picker.
 func NewWindow(a fyne.App) fyne.Window {
 	w := a.NewWindow("SM Unlocker")
 	w.Resize(fyne.NewSize(400, 220))
@@ -42,6 +47,64 @@ func NewWindow(a fyne.App) fyne.Window {
 	lastDir := prefs.String("lastDir")
 
 	var pending string
+	var files []string            // valid unlock files, in discovery order
+	labels := map[string]string{} // file path -> short picker label
+	var refresh func(string)
+
+	pathForLabel := func(label string) string {
+		for _, f := range files {
+			if labels[f] == label {
+				return f
+			}
+		}
+		return ""
+	}
+
+	// register adds a valid unlock file to the picker list (idempotent).
+	register := func(path string) {
+		for _, f := range files {
+			if f == path {
+				return
+			}
+		}
+		files = append(files, path)
+	}
+
+	// picker switches between known unlock files; hidden until there are >1.
+	// Labels are the User_<id> folder so long paths stay readable.
+	picker := widget.NewSelect(nil, func(label string) {
+		if label == "" {
+			return
+		}
+		if p := pathForLabel(label); p != "" && p != pending {
+			refresh(p)
+		}
+	})
+	picker.Hide()
+
+	syncPicker := func() {
+		used := map[string]bool{}
+		for _, f := range files {
+			lbl := f
+			if id := unlock.ExtractSteamIDFromPath(f); id != "" {
+				if cand := "User_" + id; !used[cand] {
+					lbl = cand
+				}
+			}
+			used[lbl] = true
+			labels[f] = lbl
+		}
+		opts := make([]string, len(files))
+		for i, f := range files {
+			opts[i] = labels[f]
+		}
+		picker.SetOptions(opts)
+		if len(opts) > 1 {
+			picker.Show()
+		} else {
+			picker.Hide()
+		}
+	}
 
 	updateRestore := func() {
 		if pending == "" {
@@ -55,7 +118,7 @@ func NewWindow(a fyne.App) fyne.Window {
 		}
 	}
 
-	refresh := func(path string) {
+	refresh = func(path string) {
 		path = strings.TrimSpace(path)
 		if path == "" {
 			pending = ""
@@ -72,15 +135,21 @@ func NewWindow(a fyne.App) fyne.Window {
 			return
 		}
 		pending = path
+		register(path)
+		syncPicker()
+		if lbl := labels[path]; lbl != "" && picker.Selected != lbl {
+			// SetSelected re-enters the picker callback; the pending guard
+			// above stops it from refreshing twice.
+			picker.SetSelected(lbl)
+		}
 		entry.SetText(path)
 		updateRestore()
 		if r.Added == 0 {
 			unlockBtn.Disable()
-			status.SetText(fmt.Sprintf("User %s: Already unlocked (%d/%d).", r.SteamID, r.Before, r.Total))
-			return
+		} else {
+			unlockBtn.Enable()
 		}
-		unlockBtn.Enable()
-		status.SetText(fmt.Sprintf("User %s: %d/%d — %d to add.", r.SteamID, r.Before, r.Total, r.Added))
+		status.SetText(service.StatusLine(r))
 	}
 
 	entry.OnSubmitted = func(text string) {
@@ -132,18 +201,7 @@ func NewWindow(a fyne.App) fyne.Window {
 		if pending == "" {
 			return
 		}
-		bak := pending + ".bak"
-		data, err := os.ReadFile(bak)
-		if err != nil {
-			status.SetText("Error: " + err.Error())
-			updateRestore()
-			return
-		}
-		perm := os.FileMode(0o644)
-		if st, err := os.Stat(pending); err == nil {
-			perm = st.Mode().Perm()
-		}
-		if err := os.WriteFile(pending, data, perm); err != nil {
+		if _, err := service.Restore(pending); err != nil {
 			status.SetText("Error: " + err.Error())
 			updateRestore()
 			return
@@ -152,27 +210,50 @@ func NewWindow(a fyne.App) fyne.Window {
 		status.SetText("Restored from unlock.bak. " + status.Text)
 	}
 
-	// Auto-preselect: reuse steam.FindUnlockFiles, show most recent if many.
-	if hits := steam.FindUnlockFiles(); len(hits) == 1 {
-		refresh(hits[0])
-	} else if len(hits) > 1 {
-		best := hits[0]
-		bestStat, _ := os.Stat(best)
-		for _, h := range hits[1:] {
-			st, err := os.Stat(h)
-			if err != nil {
-				continue
-			}
-			if bestStat == nil || st.ModTime().After(bestStat.ModTime()) {
-				best = h
-				bestStat = st
+	// Drop an unlock file onto the window instead of browsing for it.
+	w.SetOnDropped(func(_ fyne.Position, uris []fyne.URI) {
+		if len(uris) == 0 {
+			return
+		}
+		p := uris[0].Path()
+		if p == "" {
+			status.SetText("Error: cannot make sense of the dropped item.")
+			return
+		}
+		if st, err := os.Stat(p); err == nil && st.IsDir() {
+			status.SetText("Error: that is a folder — drop the unlock file itself.")
+			return
+		}
+		refresh(p)
+	})
+
+	// Auto-preselect: register every readable hit so the picker can switch
+	// between them, then show the most recent one.
+	if hits := findFiles(); len(hits) > 0 {
+		var valid []string
+		for _, h := range hits {
+			if _, err := service.Inspect(h); err == nil {
+				valid = append(valid, h)
 			}
 		}
-		refresh(best)
-		status.SetText(status.Text + fmt.Sprintf(" Found %d unlock files — showing most recent, Browse to change.", len(hits)))
+		if len(valid) > 0 {
+			for _, h := range valid {
+				register(h)
+			}
+			refresh(steam.MostRecent(valid))
+			if len(valid) > 1 {
+				status.SetText(status.Text + fmt.Sprintf(
+					" Found %d unlock files — showing most recent, use the list or Browse to change.",
+					len(valid)))
+			}
+		} else {
+			// None readable: surface why in the status line.
+			refresh(steam.MostRecent(hits))
+		}
 	}
 
 	w.SetContent(container.NewVBox(
+		picker,
 		container.NewBorder(nil, nil, nil, browse, entry),
 		container.NewGridWithColumns(2, unlockBtn, restoreBtn),
 		status,
