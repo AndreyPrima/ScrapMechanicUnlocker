@@ -24,7 +24,7 @@ jobs:
           go-version: stable
 
       - name: Build Linux binary
-        run: go build -ldflags="-s -w" -o sm-unlocker-linux .
+        run: go build -ldflags="-s -w -X smunlocker/internal/cli.Version=${{ github.ref_name }}" -o sm-unlocker-linux .
 
       - uses: actions/upload-artifact@v4
         with:
@@ -46,7 +46,7 @@ jobs:
           go-version: stable
 
       - name: Build Windows binary
-        run: CGO_ENABLED=1 CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++ GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -H=windowsgui" -o sm-unlocker-windows.exe .
+        run: CGO_ENABLED=1 CC=x86_64-w64-mingw32-gcc CXX=x86_64-w64-mingw32-g++ GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -H=windowsgui -X smunlocker/internal/cli.Version=${{ github.ref_name }}" -o sm-unlocker-windows.exe .
 
       - uses: actions/upload-artifact@v4
         with:

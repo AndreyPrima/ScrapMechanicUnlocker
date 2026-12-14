@@ -5,7 +5,7 @@ on:
   pull_request:
 
 jobs:
-  build:
+  linux:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -19,8 +19,37 @@ jobs:
         with:
           go-version: stable
 
+      - name: Check formatting
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "gofmt needed on:"
+            echo "$unformatted"
+            exit 1
+          fi
+
       - name: Vet
         run: go vet ./...
 
       - name: Test
-        run: go test ./... -count=1
+        run: go test ./... -race -count=1
+
+      - name: Build
+        run: go build ./...
+
+  # The headless packages (service, steam, unlock, cli) are pure Go and need
+  # no GUI toolchain, so they get a second run on Windows.
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+
+      - name: Vet (headless packages)
+        run: go vet ./internal/...
+
+      - name: Test (headless packages)
+        run: go test ./internal/... -count=1
