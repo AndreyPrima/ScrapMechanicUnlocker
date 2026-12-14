@@ -15,11 +15,29 @@ Grab the latest release: **[Download SM Unlocker](https://github.com/AndreyPrima
 
 ## Use
 
-1. Open the app. It finds your `unlock` file on its own. If not, press **Browse** or paste the path.
-2. Press **Unlock all (252)**.
-3. Done. Play.
+1. Open the app. It finds your `unlock` file on its own. If not, press **Browse**, paste the path, or drop the file onto the window.
+2. Several `User_<id>` folders? Pick the account from the list at the top — the most recent one is preselected.
+3. Press **Unlock all (252)**.
+4. Done. Play.
 
-Point the app at the file inside the `User_<id>` folder so it reads your Steam ID. Your original file stays safe as `unlock.bak`, and **Restore .bak** brings it back.
+Point the app at the file inside the `User_<id>` folder so it reads your Steam ID. Your original file stays safe as `unlock.bak`, and **Restore .bak** brings it back. Outfits your game version knows but this tool doesn't are left untouched.
+
+## Command line
+
+The same unlocker runs headless — handy for scripts:
+
+```sh
+sm-unlocker -list                     # find unlock files
+sm-unlocker -inspect                  # status of the detected file
+sm-unlocker -unlock                   # add every missing outfit
+sm-unlocker -restore                  # put unlock.bak back
+sm-unlocker -version                  # print version
+
+# or point at a file explicitly
+sm-unlocker -unlock -path "/path/to/User_<id>/unlock"
+```
+
+Exit codes: `0` success, `1` operation failed, `2` bad usage. Run `sm-unlocker -h` for all flags. With no arguments the GUI opens as usual.
 
 ## Origin
 
@@ -49,7 +67,7 @@ GOOS=windows GOARCH=amd64 \
 go build -ldflags="-s -w -H=windowsgui" -o sm-unlocker-windows.exe .
 ```
 
-Layout: `main.go`, `theme/`, `ui/`, `internal/unlock/`, `internal/steam/`, `internal/service/`.
+Layout: `main.go`, `theme/`, `ui/`, `internal/cli/`, `internal/unlock/`, `internal/steam/`, `internal/service/`.
 
 </details>
 
