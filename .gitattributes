@@ -1,0 +1,8 @@
+# Always check out text files with LF endings — gofmt and the golden-file
+# byte-parity test both depend on it, on every platform.
+* text=auto eol=lf
+
+# Binary assets must never be line-converted.
+*.png binary
+*.exe binary
+*.golden binary

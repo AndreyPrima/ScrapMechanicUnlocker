@@ -3,6 +3,7 @@ package service
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -164,6 +165,9 @@ func TestUnlockNoOpPreservesMtime(t *testing.T) {
 }
 
 func TestUnlockPreservesPerms(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX permission bits are not meaningful on Windows")
+	}
 	dir := t.TempDir()
 	fp := writeSeedFile(t, dir, "76561198000000000", unlock.SortedOutfitIDs[:3])
 	if err := os.Chmod(fp, 0o600); err != nil {
@@ -303,12 +307,14 @@ func TestRestoreFromBak(t *testing.T) {
 	if string(back) != string(orig) {
 		t.Fatal("restored content differs from original")
 	}
-	st, err := os.Stat(fp)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if st.Mode().Perm() != 0o600 {
-		t.Fatalf("restored mode = %o, want 600", st.Mode().Perm())
+	if runtime.GOOS != "windows" {
+		st, err := os.Stat(fp)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.Mode().Perm() != 0o600 {
+			t.Fatalf("restored mode = %o, want 600", st.Mode().Perm())
+		}
 	}
 	// The backup itself must survive a restore untouched.
 	bak, err := os.ReadFile(fp + ".bak")
