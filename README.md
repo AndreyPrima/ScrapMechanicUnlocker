@@ -2,7 +2,9 @@
 
 A small, native C23 tool to unlock all Scrap Mechanic customization items on Linux (GTK 3) and Windows (Win32).
 
-![SM Unlocker on Linux](assets/screenshot.png)
+![SM Unlocker screenshot 1](assets/screenshot-1.png)
+
+![SM Unlocker screenshot 2](assets/screenshot-2.png)
 
 ## Features
 
