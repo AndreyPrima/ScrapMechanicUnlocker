@@ -11,13 +11,18 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
+    container: archlinux:base-devel
     steps:
+      - name: Install container prerequisites
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed git nodejs
+
       - uses: actions/checkout@v4
 
-      - name: Install build dependencies
+      - name: Install Arch build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y build-essential pkg-config libgtk-3-dev gcc-mingw-w64
+          pacman -S --noconfirm --needed gtk3 pkgconf mingw-w64-gcc
 
       - name: Build binaries & checksums
         run: |

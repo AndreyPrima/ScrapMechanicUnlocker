@@ -3,14 +3,18 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <dwmapi.h>
+#include <objbase.h>
+#include <shlobj.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
+#include "fs_util.h"
 #include "prefs.h"
 #include "service.h"
 #include "steam.h"
 #include "unlock.h"
+#include "view_win32.h"
 
 #define ID_TITLE   100
 #define ID_SUB     101
@@ -20,6 +24,9 @@
 #define ID_RESTORE 105
 #define ID_STATUS  106
 #define ID_THEME   107
+#define ID_DATA    108
+#define ID_GAME    109
+#define ID_VIEW    110
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -59,6 +66,7 @@ static const theme_colors THEME_LIGHT = {
 };
 
 static HWND g_hwnd, g_title, g_sub, g_edit, g_browse, g_unlock, g_restore, g_status, g_theme_btn;
+static HWND g_data, g_game_btn, g_view_btn, g_viewer;
 static HBRUSH g_br_bg, g_br_panel, g_br_pressed;
 static HPEN g_pen_border, g_pen_focus;
 static HFONT g_font, g_font_title;
@@ -67,15 +75,31 @@ static int g_dpi = 96;
 static int g_light = 0;
 static const theme_colors *g_tc = &THEME_DARK;
 
+static sm_outfit_set g_outfits;
 static char g_pending[4096];
 static char g_last_dir[4096];
+static char g_game_dir[4096];
+static char g_data_detail[256];
 
 static int dpi_px(int px) {
     return MulDiv(px, g_dpi, 96);
 }
 
+static void enable_dpi_awareness(void) {
+    typedef BOOL (WINAPI *set_ctx_fn)(HANDLE);
+    HMODULE user32 = GetModuleHandleW(L"user32.dll");
+    if (user32) {
+        FARPROC raw = GetProcAddress(user32, "SetProcessDpiAwarenessContext");
+        if (raw) {
+            set_ctx_fn fn = (set_ctx_fn)(void (*)(void))raw;
+            if (fn((HANDLE)(INT_PTR)-4)) return; /* DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2 */
+        }
+    }
+    SetProcessDPIAware();
+}
+
 static int system_prefers_light(void) {
-    HKEY key = NULL;
+    HKEY key = nullptr;
     if (RegOpenKeyExW(
             HKEY_CURRENT_USER,
             L"Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize",
@@ -83,17 +107,17 @@ static int system_prefers_light(void) {
         return 0;
     }
     DWORD val = 0, sz = sizeof(val), type = 0;
-    LONG rc = RegQueryValueExW(key, L"AppsUseLightTheme", NULL, &type, (LPBYTE)&val, &sz);
+    LONG rc = RegQueryValueExW(key, L"AppsUseLightTheme", nullptr, &type, (LPBYTE)&val, &sz);
     RegCloseKey(key);
     return (rc == ERROR_SUCCESS && type == REG_DWORD && val != 0);
 }
 
 static void free_theme_gdi(void) {
-    if (g_br_bg)      { DeleteObject(g_br_bg);      g_br_bg = NULL; }
-    if (g_br_panel)   { DeleteObject(g_br_panel);   g_br_panel = NULL; }
-    if (g_br_pressed) { DeleteObject(g_br_pressed); g_br_pressed = NULL; }
-    if (g_pen_border) { DeleteObject(g_pen_border); g_pen_border = NULL; }
-    if (g_pen_focus)  { DeleteObject(g_pen_focus);  g_pen_focus = NULL; }
+    if (g_br_bg)      { DeleteObject(g_br_bg);      g_br_bg = nullptr; }
+    if (g_br_panel)   { DeleteObject(g_br_panel);   g_br_panel = nullptr; }
+    if (g_br_pressed) { DeleteObject(g_br_pressed); g_br_pressed = nullptr; }
+    if (g_pen_border) { DeleteObject(g_pen_border); g_pen_border = nullptr; }
+    if (g_pen_focus)  { DeleteObject(g_pen_focus);  g_pen_focus = nullptr; }
 }
 
 static void apply_theme(HWND hwnd, int light, int save_pref) {
@@ -115,89 +139,123 @@ static void apply_theme(HWND hwnd, int light, int save_pref) {
     if (g_theme_btn) {
         SetWindowTextW(g_theme_btn, g_light ? L"Theme: Light" : L"Theme: Dark");
     }
+    if (g_viewer && IsWindow(g_viewer)) {
+        sm_view_win32_set_theme(g_viewer, g_light);
+    }
     if (save_pref) sm_prefs_save_theme(g_light);
     if (hwnd) {
-        RedrawWindow(hwnd, NULL, NULL,
+        RedrawWindow(hwnd, nullptr, nullptr,
                      RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_FRAME);
     }
 }
 
-static void utf8_to_wide_buf(const char *src, wchar_t *dst, int cap) {
-    if (cap <= 0) return;
-    if (!src || src[0] == '\0') { dst[0] = L'\0'; return; }
-    int n = MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, cap);
-    if (n <= 0) dst[0] = L'\0';
-}
-
-static void wide_to_utf8_buf(const wchar_t *src, char *dst, int cap) {
-    if (cap <= 0) return;
-    if (!src || src[0] == L'\0') { dst[0] = '\0'; return; }
-    int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, cap, NULL, NULL);
-    if (n <= 0) dst[0] = '\0';
+static void set_text_utf8(HWND hwnd, const char *msg) {
+    if (!hwnd) return;
+    wchar_t *w = sm_utf8_to_wide(msg ? msg : "");
+    if (!w) return;
+    SetWindowTextW(hwnd, w);
+    free(w);
 }
 
 static void set_status(const char *msg) {
-    wchar_t w[1024];
-    utf8_to_wide_buf(msg, w, 1024);
-    SetWindowTextW(g_status, w);
+    set_text_utf8(g_status, msg);
 }
 
-static void trim_inplace(char *s) {
-    size_t start = 0;
-    while (s[start] == ' ' || s[start] == '\t' || s[start] == '\r' || s[start] == '\n') start++;
-    if (start > 0) memmove(s, s + start, strlen(s + start) + 1);
-    size_t len = strlen(s);
-    while (len > 0 && (s[len - 1] == ' ' || s[len - 1] == '\t' || s[len - 1] == '\r' || s[len - 1] == '\n')) {
-        s[--len] = '\0';
+static void update_count_labels(void) {
+    size_t count = sm_outfits_count(&g_outfits);
+    char sub[128];
+    snprintf(sub, sizeof(sub), "Unlock all %zu Scrap Mechanic customization items", count);
+    set_text_utf8(g_sub, sub);
+
+    char label[64];
+    snprintf(label, sizeof(label), "Unlock all (%zu)", count);
+    set_text_utf8(g_unlock, label);
+    InvalidateRect(g_unlock, nullptr, TRUE);
+}
+
+static void update_data_label(void) {
+    size_t count = sm_outfits_count(&g_outfits);
+    char text[4224];
+    if (g_outfits.source == SM_OUTFITS_SOURCE_LIVE) {
+        const char *path = g_outfits.source_path ? g_outfits.source_path : "survival_items.lua";
+        snprintf(text, sizeof(text), "Game data: %zu items loaded from %s", count, path);
+    } else {
+        snprintf(text, sizeof(text),
+                 "Warning: built-in %zu-item fallback — click Locate game…", count);
+    }
+    set_text_utf8(g_data, text);
+}
+
+static void load_initial_outfits(void) {
+    sm_outfits_init(&g_outfits);
+    sm_err err = sm_outfits_load_auto(&g_outfits, g_game_dir);
+    if (err != SM_OK) {
+        snprintf(g_data_detail, sizeof(g_data_detail), "%s", sm_err_str(err));
+        sm_err fallback = sm_outfits_load_builtin(&g_outfits);
+        if (fallback != SM_OK) {
+            snprintf(g_data_detail, sizeof(g_data_detail),
+                     "fallback failed: %s", sm_err_str(fallback));
+        }
     }
 }
 
 static void save_dir_of(const char *path) {
-    size_t len = strlen(path);
-    while (len > 0 && path[len - 1] != '\\' && path[len - 1] != '/') len--;
-    if (len > 0) {
-        size_t copy = len < sizeof(g_last_dir) - 1 ? len : sizeof(g_last_dir) - 1;
-        memcpy(g_last_dir, path, copy);
-        g_last_dir[copy] = '\0';
+    char *dir = sm_parent_dir_of(path);
+    if (dir && dir[0] != '\0') {
+        sm_copy_text(g_last_dir, sizeof(g_last_dir), dir);
         sm_prefs_save_last_dir(g_last_dir);
+    }
+    free(dir);
+}
+
+static void refresh_viewer_unlock(void) {
+    if (g_viewer && IsWindow(g_viewer)) {
+        sm_view_win32_set_unlock(g_viewer, &g_outfits, g_pending);
     }
 }
 
 static void apply_result(const char *path, const sm_result *r,
-                         const char *prefix, const char *suffix) {
+                         bool post_unlock, const char *prefix, const char *suffix) {
     snprintf(g_pending, sizeof(g_pending), "%s", path);
-    wchar_t wpath[4096];
-    utf8_to_wide_buf(path, wpath, 4096);
-    SetWindowTextW(g_edit, wpath);
+    refresh_viewer_unlock();
+    set_text_utf8(g_edit, path);
     EnableWindow(g_restore, r->has_backup ? TRUE : FALSE);
 
-    size_t have = (r->added <= r->total) ? (r->total - r->added) : 0;
-    char core[256];
-    if (r->added == 0) {
+    size_t remaining = post_unlock ? 0 : r->added;
+    size_t have = (remaining <= r->total) ? (r->total - remaining) : 0;
+    char core[320];
+    if (remaining == 0 && (post_unlock || r->crc_valid)) {
         EnableWindow(g_unlock, FALSE);
         snprintf(core, sizeof(core), "User %s: Already unlocked (%zu/%zu).",
                  r->steam_id, have, r->total);
+    } else if (remaining == 0 && !r->crc_valid) {
+        EnableWindow(g_unlock, TRUE);
+        snprintf(core, sizeof(core),
+                 "User %s: %zu/%zu — CRC mismatch, click Unlock to repair.",
+                 r->steam_id, have, r->total);
     } else {
         EnableWindow(g_unlock, TRUE);
-        snprintf(core, sizeof(core), "User %s: %zu/%zu — %zu to add.",
-                 r->steam_id, have, r->total, r->added);
+        snprintf(core, sizeof(core), "User %s: %zu/%zu — %zu to add%s.",
+                 r->steam_id, have, r->total, remaining,
+                 r->crc_valid ? "" : " (CRC mismatch)");
     }
 
     char msg[640];
     snprintf(msg, sizeof(msg), "%s%s%s",
              prefix ? prefix : "", core, suffix ? suffix : "");
     set_status(msg);
-    InvalidateRect(g_unlock, NULL, TRUE);
-    InvalidateRect(g_restore, NULL, TRUE);
+    InvalidateRect(g_unlock, nullptr, TRUE);
+    InvalidateRect(g_restore, nullptr, TRUE);
 }
 
 static void inspect_path(const char *raw_path, const char *suffix) {
     char path[4096];
     snprintf(path, sizeof(path), "%s", raw_path ? raw_path : "");
-    trim_inplace(path);
+    sm_trim_inplace(path);
 
     if (path[0] == '\0') {
         g_pending[0] = '\0';
+        refresh_viewer_unlock();
         EnableWindow(g_unlock, FALSE);
         EnableWindow(g_restore, FALSE);
         set_status("Select your unlock file.");
@@ -205,17 +263,76 @@ static void inspect_path(const char *raw_path, const char *suffix) {
     }
 
     sm_result r;
-    sm_err err = sm_service_inspect(path, &r);
+    sm_err err = sm_service_inspect(path, &g_outfits, &r);
     if (err != SM_OK) {
         g_pending[0] = '\0';
+        refresh_viewer_unlock();
         EnableWindow(g_unlock, FALSE);
         EnableWindow(g_restore, FALSE);
-        char msg[512];
+        char msg[4224];
         snprintf(msg, sizeof(msg), "Error: %s: %s", sm_err_str(err), path);
         set_status(msg);
         return;
     }
-    apply_result(path, &r, NULL, suffix);
+    apply_result(path, &r, false, nullptr, suffix);
+}
+
+static void do_locate_game(void) {
+    HRESULT com_hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    BROWSEINFOW bi;
+    ZeroMemory(&bi, sizeof(bi));
+    bi.hwndOwner = g_hwnd;
+    bi.lpszTitle = L"Select Scrap Mechanic folder";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    if (pidl) {
+        wchar_t wpath[4096];
+        if (SHGetPathFromIDListW(pidl, wpath)) {
+            char chosen[4096];
+            sm_wide_to_utf8_buf(wpath, chosen, sizeof(chosen));
+            sm_outfit_set candidate;
+            sm_outfits_init(&candidate);
+            sm_err err = sm_outfits_load_from_game_dir(chosen, &candidate);
+            if (err == SM_OK) {
+                if (g_viewer && IsWindow(g_viewer)) DestroyWindow(g_viewer);
+                g_viewer = nullptr;
+                sm_outfits_free(&g_outfits);
+                g_outfits = candidate;
+                snprintf(g_game_dir, sizeof(g_game_dir), "%s", chosen);
+                g_data_detail[0] = '\0';
+                sm_prefs_save_game_dir(g_game_dir);
+                update_count_labels();
+                update_data_label();
+                if (g_pending[0] != '\0') {
+                    inspect_path(g_pending, " Game data reloaded.");
+                } else {
+                    char msg[4224];
+                    snprintf(msg, sizeof(msg), "Game data reloaded: %zu items from %s",
+                             sm_outfits_count(&g_outfits), chosen);
+                    set_status(msg);
+                }
+            } else {
+                sm_outfits_free(&candidate);
+                char msg[4224];
+                snprintf(msg, sizeof(msg), "Could not load game data from %s: %s",
+                         chosen, sm_err_str(err));
+                set_status(msg);
+            }
+        }
+        CoTaskMemFree(pidl);
+    }
+    if (SUCCEEDED(com_hr)) CoUninitialize();
+}
+
+static void do_view_items(void) {
+    if (g_viewer && !IsWindow(g_viewer)) g_viewer = nullptr;
+    if (g_viewer) {
+        SetForegroundWindow(g_viewer);
+        return;
+    }
+    g_viewer = sm_view_win32_open(g_hwnd, &g_outfits,
+                                  g_game_dir[0] != '\0' ? g_game_dir : nullptr,
+                                  g_pending, g_light);
 }
 
 static void do_browse(void) {
@@ -223,11 +340,11 @@ static void do_browse(void) {
     wchar_t init_dir[4096] = {0};
 
     if (g_last_dir[0] != '\0') {
-        utf8_to_wide_buf(g_last_dir, init_dir, 4096);
+        sm_utf8_to_wide_buf(g_last_dir, init_dir, 4096);
     } else {
         char *def = sm_steam_default_dir();
         if (def) {
-            utf8_to_wide_buf(def, init_dir, 4096);
+            sm_utf8_to_wide_buf(def, init_dir, 4096);
             free(def);
         }
     }
@@ -239,55 +356,55 @@ static void do_browse(void) {
     ofn.lpstrFilter = L"All files\0*.*\0\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = 4096;
-    ofn.lpstrInitialDir = init_dir[0] ? init_dir : NULL;
+    ofn.lpstrInitialDir = init_dir[0] ? init_dir : nullptr;
     ofn.lpstrTitle = L"Select your unlock file";
     ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
 
     if (GetOpenFileNameW(&ofn)) {
         char utf8[4096];
-        wide_to_utf8_buf(file, utf8, sizeof(utf8));
+        sm_wide_to_utf8_buf(file, utf8, sizeof(utf8));
         save_dir_of(utf8);
-        inspect_path(utf8, NULL);
+        inspect_path(utf8, nullptr);
     }
 }
 
 static void do_unlock(void) {
     if (g_pending[0] == '\0') return;
     EnableWindow(g_unlock, FALSE);
-    InvalidateRect(g_unlock, NULL, TRUE);
+    InvalidateRect(g_unlock, nullptr, TRUE);
     set_status("Working…");
 
     sm_result r;
-    sm_err err = sm_service_unlock(g_pending, &r);
+    sm_err err = sm_service_unlock(g_pending, &g_outfits, &r);
     if (err != SM_OK) {
         char msg[256];
         snprintf(msg, sizeof(msg), "Error: %s", sm_err_str(err));
         set_status(msg);
-        if (sm_service_inspect(g_pending, &r) == SM_OK && r.added > 0) {
+        if (sm_service_inspect(g_pending, &g_outfits, &r) == SM_OK &&
+            (r.added > 0 || !r.crc_valid)) {
             EnableWindow(g_unlock, TRUE);
-            InvalidateRect(g_unlock, NULL, TRUE);
+            InvalidateRect(g_unlock, nullptr, TRUE);
         }
         EnableWindow(g_restore, sm_service_has_backup(g_pending) ? TRUE : FALSE);
-        InvalidateRect(g_restore, NULL, TRUE);
+        InvalidateRect(g_restore, nullptr, TRUE);
         return;
     }
-    r.added = 0;
-    apply_result(g_pending, &r, NULL, NULL);
+    apply_result(g_pending, &r, true, nullptr, nullptr);
 }
 
 static void do_restore(void) {
     if (g_pending[0] == '\0') return;
     sm_result r;
-    sm_err err = sm_service_restore(g_pending, &r);
+    sm_err err = sm_service_restore(g_pending, &g_outfits, &r);
     if (err != SM_OK) {
         char msg[256];
         snprintf(msg, sizeof(msg), "Error: %s", sm_err_str(err));
         set_status(msg);
         EnableWindow(g_restore, sm_service_has_backup(g_pending) ? TRUE : FALSE);
-        InvalidateRect(g_restore, NULL, TRUE);
+        InvalidateRect(g_restore, nullptr, TRUE);
         return;
     }
-    apply_result(g_pending, &r, "Restored from unlock.bak. ", NULL);
+    apply_result(g_pending, &r, false, "Restored from unlock.bak. ", nullptr);
 }
 
 static void layout_controls(int w, int h) {
@@ -303,13 +420,17 @@ static void layout_controls(int w, int h) {
     int sub_h    = dpi_px(18);
     int row_h    = dpi_px(30);
     int browse_w = dpi_px(86);
+    int game_w   = dpi_px(112);
+    int data_h   = dpi_px(36);
     int status_h = dpi_px(60);
     int theme_w  = dpi_px(100);
+    int view_w   = dpi_px(150);
     int theme_h  = dpi_px(26);
 
     int card_h = title_h + dpi_px(2) + sub_h + dpi_px(14)
                + row_h + dpi_px(10)
                + (row_h + dpi_px(2)) + dpi_px(12)
+               + data_h + dpi_px(10)
                + status_h + dpi_px(8)
                + theme_h;
 
@@ -332,9 +453,14 @@ static void layout_controls(int w, int h) {
     MoveWindow(g_restore, x0 + half + gap, y, card_w - half - gap, row_h + dpi_px(2), TRUE);
     y += row_h + dpi_px(2) + dpi_px(12);
 
+    MoveWindow(g_data, x0, y, card_w - game_w - gap, data_h, TRUE);
+    MoveWindow(g_game_btn, x0 + card_w - game_w, y + dpi_px(5), game_w, dpi_px(26), TRUE);
+    y += data_h + dpi_px(10);
+
     MoveWindow(g_status, x0, y, card_w, status_h, TRUE);
     y += status_h + dpi_px(8);
 
+    MoveWindow(g_view_btn, x0, y, view_w, theme_h, TRUE);
     MoveWindow(g_theme_btn, x0 + card_w - theme_w, y, theme_w, theme_h, TRUE);
 }
 
@@ -353,8 +479,8 @@ static LRESULT CALLBACK edit_subclass_proc(HWND hwnd, UINT msg, WPARAM wp, LPARA
         wchar_t w[4096] = {0};
         GetWindowTextW(hwnd, w, 4096);
         char utf8[4096];
-        wide_to_utf8_buf(w, utf8, sizeof(utf8));
-        inspect_path(utf8, NULL);
+        sm_wide_to_utf8_buf(w, utf8, sizeof(utf8));
+        inspect_path(utf8, nullptr);
         return 0;
     }
     if (msg == WM_CHAR && wp == L'\r') return 0;
@@ -386,25 +512,28 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
 
         g_title = CreateWindowW(L"STATIC", L"SM Unlocker",
-            WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, hwnd, (HMENU)ID_TITLE, NULL, NULL);
-        wchar_t sub_w[96];
-        _snwprintf(sub_w, 96, L"Unlock all %u Scrap Mechanic outfits", SM_OUTFIT_COUNT);
-        g_sub = CreateWindowW(L"STATIC", sub_w,
-            WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, hwnd, (HMENU)ID_SUB, NULL, NULL);
+            WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, hwnd, (HMENU)ID_TITLE, nullptr, nullptr);
+        g_sub = CreateWindowW(L"STATIC", L"Unlocking customization items",
+            WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, hwnd, (HMENU)ID_SUB, nullptr, nullptr);
         g_edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, (HMENU)ID_EDIT, NULL, NULL);
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL, 0, 0, 0, 0, hwnd, (HMENU)ID_EDIT, nullptr, nullptr);
         g_browse = CreateWindowW(L"BUTTON", L"Browse…",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)ID_BROWSE, NULL, NULL);
-        wchar_t ulabel[64];
-        _snwprintf(ulabel, 64, L"Unlock all (%u)", SM_OUTFIT_COUNT);
-        g_unlock = CreateWindowW(L"BUTTON", ulabel,
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)ID_UNLOCK, NULL, NULL);
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)ID_BROWSE, nullptr, nullptr);
+        g_unlock = CreateWindowW(L"BUTTON", L"Unlock all",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)ID_UNLOCK, nullptr, nullptr);
         g_restore = CreateWindowW(L"BUTTON", L"Restore .bak",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)ID_RESTORE, NULL, NULL);
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)ID_RESTORE, nullptr, nullptr);
+        g_data = CreateWindowW(L"STATIC", L"Loading game data…",
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX | SS_PATHELLIPSIS,
+            0, 0, 0, 0, hwnd, (HMENU)ID_DATA, nullptr, nullptr);
+        g_game_btn = CreateWindowW(L"BUTTON", L"Locate game…",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)ID_GAME, nullptr, nullptr);
         g_status = CreateWindowW(L"STATIC", L"Select your unlock file.",
-            WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0, hwnd, (HMENU)ID_STATUS, NULL, NULL);
+            WS_CHILD | WS_VISIBLE | SS_LEFT | SS_NOPREFIX, 0, 0, 0, 0, hwnd, (HMENU)ID_STATUS, nullptr, nullptr);
         g_theme_btn = CreateWindowW(L"BUTTON", L"Theme: Dark",
-            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)ID_THEME, NULL, NULL);
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)ID_THEME, nullptr, nullptr);
+        g_view_btn = CreateWindowW(L"BUTTON", L"View items…",
+            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd, (HMENU)ID_VIEW, nullptr, nullptr);
 
         SendMessageW(g_title, WM_SETFONT, (WPARAM)g_font_title, TRUE);
         SendMessageW(g_sub, WM_SETFONT, (WPARAM)g_font, TRUE);
@@ -412,21 +541,35 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SendMessageW(g_browse, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(g_unlock, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(g_restore, WM_SETFONT, (WPARAM)g_font, TRUE);
+        SendMessageW(g_data, WM_SETFONT, (WPARAM)g_font, TRUE);
+        SendMessageW(g_game_btn, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(g_status, WM_SETFONT, (WPARAM)g_font, TRUE);
         SendMessageW(g_theme_btn, WM_SETFONT, (WPARAM)g_font, TRUE);
+        SendMessageW(g_view_btn, WM_SETFONT, (WPARAM)g_font, TRUE);
 
         g_orig_edit_proc = (WNDPROC)SetWindowLongPtrW(g_edit, GWLP_WNDPROC, (LONG_PTR)edit_subclass_proc);
 
         EnableWindow(g_unlock, FALSE);
         EnableWindow(g_restore, FALSE);
 
+        update_count_labels();
+        update_data_label();
+        if (g_outfits.source != SM_OUTFITS_SOURCE_LIVE) {
+            char msg[4224];
+            snprintf(msg, sizeof(msg),
+                     "Warning: %s. Using the built-in %zu-item snapshot; click Locate game… to refresh.",
+                     g_data_detail[0] ? g_data_detail : "game data unavailable",
+                     sm_outfits_count(&g_outfits));
+            set_status(msg);
+        }
+
         apply_theme(hwnd, g_light, 0);
         return 0;
     }
     case WM_GETMINMAXINFO: {
         MINMAXINFO *mmi = (MINMAXINFO *)lp;
-        mmi->ptMinTrackSize.x = dpi_px(380);
-        mmi->ptMinTrackSize.y = dpi_px(330);
+        mmi->ptMinTrackSize.x = dpi_px(420);
+        mmi->ptMinTrackSize.y = dpi_px(410);
         return 0;
     }
     case WM_SIZE:
@@ -477,10 +620,15 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case ID_BROWSE:  do_browse();                    return 0;
         case ID_UNLOCK:  do_unlock();                    return 0;
         case ID_RESTORE: do_restore();                   return 0;
+        case ID_GAME:    do_locate_game();                return 0;
+        case ID_VIEW:    do_view_items();                return 0;
         case ID_THEME:   apply_theme(hwnd, !g_light, 1); return 0;
         }
         break;
     case WM_DESTROY:
+        if (g_viewer && IsWindow(g_viewer)) DestroyWindow(g_viewer);
+        g_viewer = nullptr;
+        sm_outfits_free(&g_outfits);
         free_theme_gdi();
         if (g_font_title && g_font_title != g_font) DeleteObject(g_font_title);
         if (g_font && g_font != (HFONT)GetStockObject(DEFAULT_GUI_FONT)) DeleteObject(g_font);
@@ -490,20 +638,12 @@ static LRESULT CALLBACK wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(hwnd, msg, wp, lp);
 }
 
-static size_t pick_newest_file(const sm_path_list *hits) {
-    size_t best = 0;
-    int64_t best_mt = sm_service_mtime_ns(hits->items[0]);
-    for (size_t i = 1; i < hits->count; i++) {
-        int64_t mt = sm_service_mtime_ns(hits->items[i]);
-        if (mt > best_mt) { best_mt = mt; best = i; }
-    }
-    return best;
-}
-
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int show) {
     (void)hPrev; (void)cmdLine;
-    SetProcessDPIAware();
+    enable_dpi_awareness();
     sm_prefs_load_last_dir(g_last_dir, sizeof(g_last_dir));
+    sm_prefs_load_game_dir(g_game_dir, sizeof(g_game_dir));
+    load_initial_outfits();
 
     int saved_theme = sm_prefs_load_theme();
     g_light = (saved_theme >= 0) ? saved_theme : system_prefers_light();
@@ -513,27 +653,27 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int show) 
     ZeroMemory(&wc, sizeof(wc));
     wc.lpfnWndProc = wnd_proc;
     wc.hInstance = hInst;
-    wc.hCursor = LoadCursorW(NULL, IDC_ARROW);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = L"SMUnlockerClass";
     RegisterClassW(&wc);
 
-    HDC screen_dc = GetDC(NULL);
+    HDC screen_dc = GetDC(nullptr);
     int init_dpi = screen_dc ? GetDeviceCaps(screen_dc, LOGPIXELSY) : 96;
-    if (screen_dc) ReleaseDC(NULL, screen_dc);
-    RECT wr = { 0, 0, MulDiv(540, init_dpi, 96), MulDiv(290, init_dpi, 96) };
+    if (screen_dc) ReleaseDC(nullptr, screen_dc);
+    RECT wr = { 0, 0, MulDiv(580, init_dpi, 96), MulDiv(380, init_dpi, 96) };
     AdjustWindowRectEx(&wr, WS_OVERLAPPEDWINDOW, FALSE, 0);
 
     HWND hwnd = CreateWindowW(wc.lpszClassName, L"SM Unlocker",
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT,
         wr.right - wr.left, wr.bottom - wr.top,
-        NULL, NULL, hInst, NULL);
+        nullptr, nullptr, hInst, nullptr);
     if (!hwnd) return 1;
 
     sm_path_list hits = sm_steam_find_unlock_files();
     if (hits.count == 1) {
-        inspect_path(hits.items[0], NULL);
+        inspect_path(hits.items[0], nullptr);
     } else if (hits.count > 1) {
-        size_t best = pick_newest_file(&hits);
+        size_t best = sm_fs_pick_newest((const char *const *)hits.items, hits.count);
         char suffix[128];
         snprintf(suffix, sizeof(suffix),
                  " Found %zu unlock files — showing most recent, Browse to change.",
@@ -546,7 +686,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE hPrev, LPWSTR cmdLine, int show) 
     UpdateWindow(hwnd);
 
     MSG msg;
-    while (GetMessageW(&msg, NULL, 0, 0) > 0) {
+    while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
         if (!IsDialogMessageW(hwnd, &msg)) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);

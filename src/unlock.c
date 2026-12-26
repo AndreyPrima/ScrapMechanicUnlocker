@@ -3,72 +3,18 @@
 #include <stdlib.h>
 #include <string.h>
 
-#if !defined(__STDC_NO_ATOMICS__)
-#include <stdatomic.h>
-#endif
-
-static uint32_t crc_table[256];
-#if !defined(__STDC_NO_ATOMICS__)
-static atomic_int crc_state = 0;
-#else
-static int crc_state = 0;
-#endif
-
-static void crc32_init(void) {
-#if !defined(__STDC_NO_ATOMICS__)
-    if (atomic_load_explicit(&crc_state, memory_order_acquire) == 2) {
-        return;
-    }
-    int expected = 0;
-    if (atomic_compare_exchange_strong(&crc_state, &expected, 1)) {
-        for (uint32_t i = 0; i < 256; i++) {
-            uint32_t c = i;
-            for (int j = 0; j < 8; j++) {
-                c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-            }
-            crc_table[i] = c;
-        }
-        atomic_store_explicit(&crc_state, 2, memory_order_release);
-        return;
-    }
-    while (atomic_load_explicit(&crc_state, memory_order_acquire) != 2) {
-    }
-#else
-    if (crc_state == 2) return;
-    for (uint32_t i = 0; i < 256; i++) {
-        uint32_t c = i;
-        for (int j = 0; j < 8; j++) {
-            c = (c & 1u) ? (0xEDB88320u ^ (c >> 1)) : (c >> 1);
-        }
-        crc_table[i] = c;
-    }
-    crc_state = 2;
-#endif
-}
+static_assert(SM_UUID_SIZE == 16, "unlock format requires 16-byte UUIDs");
 
 uint32_t sm_crc32_update(uint32_t crc, const uint8_t *buf, size_t len) {
-    crc32_init();
+    constexpr uint32_t poly = 0xEDB88320u;
     crc = ~crc;
     for (size_t i = 0; i < len; i++) {
-        crc = crc_table[(crc ^ buf[i]) & 0xFFu] ^ (crc >> 8);
+        crc ^= (uint32_t)buf[i];
+        for (int bit = 0; bit < 8; bit++) {
+            crc = (crc & 1u) ? (poly ^ (crc >> 1)) : (crc >> 1);
+        }
     }
     return ~crc;
-}
-
-const char *sm_err_str(sm_err err) {
-    switch (err) {
-    case SM_OK:               return "ok";
-    case SM_ERR_IO:           return "I/O error";
-    case SM_ERR_TOO_SMALL:    return "file too small";
-    case SM_ERR_BAD_MAGIC:    return "not an unlock file";
-    case SM_ERR_TRUNCATED:    return "unlock file is truncated";
-    case SM_ERR_CRC_MISMATCH: return "unlock file CRC mismatch";
-    case SM_ERR_BAD_STEAM_ID: return "invalid Steam ID";
-    case SM_ERR_NO_STEAM_ID:  return "could not determine Steam ID from path (expected .../User_<id>/...)";
-    case SM_ERR_BAD_UUID:     return "invalid UUID";
-    case SM_ERR_NOMEM:        return "out of memory";
-    }
-    return "unknown error";
 }
 
 static uint32_t read_be32(const uint8_t *p) {
@@ -91,11 +37,11 @@ static void write_le64(uint8_t *p, uint64_t v) {
     }
 }
 
-static int is_ascii_space(unsigned char c) {
+static bool is_ascii_space(unsigned char c) {
     return c == ' ' || c == '\t' || c == '\r' || c == '\n';
 }
 
-static int is_ascii_digit(unsigned char c) {
+static bool is_ascii_digit(unsigned char c) {
     return c >= '0' && c <= '9';
 }
 
@@ -117,7 +63,7 @@ sm_err sm_parse_steam_id64(const char *s, uint64_t *out) {
     return SM_OK;
 }
 
-static int is_sep(char c) {
+static bool is_sep(char c) {
     return c == '/' || c == '\\';
 }
 
@@ -136,10 +82,10 @@ sm_err sm_unlock_extract_steam_id(const char *path, char *out, size_t out_cap) {
         if (seg_len > 5 && memcmp(path + start, "User_", 5) == 0) {
             const char *digits = path + start + 5;
             size_t dlen = seg_len - 5;
-            int all_digits = 1;
+            bool all_digits = true;
             for (size_t i = 0; i < dlen; i++) {
                 if (!is_ascii_digit((unsigned char)digits[i])) {
-                    all_digits = 0;
+                    all_digits = false;
                     break;
                 }
             }
@@ -166,25 +112,100 @@ static uint32_t compute_crc(uint64_t steam_id, const uint8_t *uuids, size_t coun
     return sm_crc32_update(crc, uuids, count * SM_UUID_SIZE);
 }
 
-sm_err sm_unlock_generate_full(const char *steam_id, uint8_t out[SM_UNLOCK_FULL_SIZE]) {
+static sm_err validate_header(const uint8_t *data, size_t len, uint32_t *out_count) {
+    if (!data || len < SM_UNLOCK_HEADER_SIZE) return SM_ERR_TOO_SMALL;
+    if (read_be32(data) != SM_UNLOCK_MAGIC) return SM_ERR_BAD_MAGIC;
+    uint32_t count = read_be32(data + 8);
+    if ((size_t)count > (len - SM_UNLOCK_HEADER_SIZE) / SM_UUID_SIZE) {
+        return SM_ERR_TRUNCATED;
+    }
+    *out_count = count;
+    return SM_OK;
+}
+
+static sm_err build_unlock_buf(uint64_t id, const uint8_t *sorted_uniq, size_t count,
+                               uint8_t **out, size_t *out_len) {
+    if (count > UINT32_MAX || count > (SIZE_MAX - SM_UNLOCK_HEADER_SIZE) / SM_UUID_SIZE) {
+        return SM_ERR_NOMEM;
+    }
+    size_t total = SM_UNLOCK_HEADER_SIZE + count * SM_UUID_SIZE;
+    uint8_t *buf = (uint8_t *)malloc(total);
+    if (!buf) return SM_ERR_NOMEM;
+
+    uint32_t crc = compute_crc(id, sorted_uniq, count);
+    write_be32(buf + 0, SM_UNLOCK_MAGIC);
+    write_be32(buf + 4, crc);
+    write_be32(buf + 8, (uint32_t)count);
+    if (count > 0) {
+        memcpy(buf + SM_UNLOCK_HEADER_SIZE, sorted_uniq, count * SM_UUID_SIZE);
+    }
+    *out = buf;
+    *out_len = total;
+    return SM_OK;
+}
+
+sm_err sm_unlock_generate_all(const char *steam_id,
+                              const sm_outfit_set *outfits,
+                              uint8_t **out, size_t *out_len) {
+    if (!out || !out_len) return SM_ERR_IO;
+    *out = nullptr;
+    *out_len = 0;
+    if (!outfits || !outfits->bytes || outfits->count == 0) return SM_ERR_NO_OUTFITS;
+
     uint64_t id = 0;
     sm_err err = sm_parse_steam_id64(steam_id, &id);
     if (err != SM_OK) return err;
 
-    const uint8_t *sorted = sm_outfits_sorted_bytes();
-    uint32_t crc = compute_crc(id, sorted, SM_OUTFIT_COUNT);
+    /* outfits->bytes is already sorted and deduplicated by sm_outfits_adopt(). */
+    return build_unlock_buf(id, outfits->bytes, outfits->count, out, out_len);
+}
 
-    write_be32(out + 0, SM_UNLOCK_MAGIC);
-    write_be32(out + 4, crc);
-    write_be32(out + 8, SM_OUTFIT_COUNT);
-    memcpy(out + SM_UNLOCK_HEADER_SIZE, sorted, SM_OUTFIT_COUNT * SM_UUID_SIZE);
-    return SM_OK;
+sm_err sm_unlock_merge_generate(const char *steam_id,
+                                const sm_outfit_set *outfits,
+                                const uint8_t *existing_data,
+                                size_t existing_len,
+                                uint8_t **out, size_t *out_len,
+                                size_t *out_count) {
+    if (!out || !out_len) return SM_ERR_IO;
+    *out = nullptr;
+    *out_len = 0;
+    if (out_count) *out_count = 0;
+    if (!outfits || !outfits->bytes || outfits->count == 0) return SM_ERR_NO_OUTFITS;
+
+    uint32_t existing_count = 0;
+    sm_err err = validate_header(existing_data, existing_len, &existing_count);
+    if (err != SM_OK) return err;
+
+    if (outfits->count > UINT32_MAX ||
+        (size_t)existing_count > (size_t)UINT32_MAX - outfits->count) {
+        return SM_ERR_NOMEM;
+    }
+    size_t combined_count = outfits->count + (size_t)existing_count;
+    if (combined_count > (SIZE_MAX - SM_UNLOCK_HEADER_SIZE) / SM_UUID_SIZE) {
+        return SM_ERR_NOMEM;
+    }
+
+    uint8_t *merged = (uint8_t *)malloc(combined_count * SM_UUID_SIZE);
+    if (!merged) return SM_ERR_NOMEM;
+    memcpy(merged, outfits->bytes, outfits->count * SM_UUID_SIZE);
+    if (existing_count > 0) {
+        memcpy(merged + outfits->count * SM_UUID_SIZE,
+               existing_data + SM_UNLOCK_HEADER_SIZE,
+               (size_t)existing_count * SM_UUID_SIZE);
+    }
+
+    err = sm_unlock_generate(steam_id, merged, combined_count, out, out_len);
+    free(merged);
+    if (err == SM_OK && out_count) {
+        *out_count = (size_t)read_be32(*out + 8);
+    }
+    return err;
 }
 
 sm_err sm_unlock_generate(const char *steam_id, const uint8_t *uuids, size_t count,
                           uint8_t **out, size_t *out_len) {
     if (!out || !out_len) return SM_ERR_IO;
-    *out = NULL;
+    *out = nullptr;
     *out_len = 0;
 
     uint64_t id = 0;
@@ -194,7 +215,7 @@ sm_err sm_unlock_generate(const char *steam_id, const uint8_t *uuids, size_t cou
         return SM_ERR_NOMEM;
     }
 
-    uint8_t *tmp = NULL;
+    uint8_t *tmp = nullptr;
     size_t uniq = 0;
     if (count > 0) {
         if (!uuids) return SM_ERR_BAD_UUID;
@@ -213,51 +234,32 @@ sm_err sm_unlock_generate(const char *steam_id, const uint8_t *uuids, size_t cou
         }
     }
 
-    size_t total = SM_UNLOCK_HEADER_SIZE + uniq * SM_UUID_SIZE;
-    uint8_t *buf = (uint8_t *)malloc(total);
-    if (!buf) {
-        free(tmp);
-        return SM_ERR_NOMEM;
-    }
-    uint32_t crc = compute_crc(id, tmp, uniq);
-    write_be32(buf + 0, SM_UNLOCK_MAGIC);
-    write_be32(buf + 4, crc);
-    write_be32(buf + 8, (uint32_t)uniq);
-    if (uniq > 0) {
-        memcpy(buf + SM_UNLOCK_HEADER_SIZE, tmp, uniq * SM_UUID_SIZE);
-    }
+    err = build_unlock_buf(id, tmp, uniq, out, out_len);
     free(tmp);
-    *out = buf;
-    *out_len = total;
-    return SM_OK;
+    return err;
 }
 
-static sm_err validate_header(const uint8_t *data, size_t len, uint32_t *out_count) {
-    if (!data || len < SM_UNLOCK_HEADER_SIZE) return SM_ERR_TOO_SMALL;
-    if (read_be32(data) != SM_UNLOCK_MAGIC) return SM_ERR_BAD_MAGIC;
-    uint32_t count = read_be32(data + 8);
-    if ((size_t)count > (len - SM_UNLOCK_HEADER_SIZE) / SM_UUID_SIZE) {
-        return SM_ERR_TRUNCATED;
-    }
-    *out_count = count;
-    return SM_OK;
-}
-
-sm_err sm_unlock_inspect_buf(const uint8_t *data, size_t len,
+sm_err sm_unlock_inspect_buf(const sm_outfit_set *outfits,
+                             const uint8_t *data, size_t len,
                              size_t *out_before, size_t *out_missing) {
     uint32_t count = 0;
     sm_err err = validate_header(data, len, &count);
     if (err != SM_OK) return err;
 
-    /* 256-bit stack bitset covers all 252 known outfits without heap allocation. */
-    uint64_t seen[4] = {0, 0, 0, 0};
+    size_t total = sm_outfits_count(outfits);
+    if (!outfits || !outfits->bytes || total == 0) return SM_ERR_NO_OUTFITS;
+
+    size_t words = (total + 63u) / 64u;
+    uint64_t *seen = (uint64_t *)calloc(words, sizeof(uint64_t));
+    if (!seen) return SM_ERR_NOMEM;
+
     size_t matched = 0;
     const uint8_t *payload = data + SM_UNLOCK_HEADER_SIZE;
 
     for (uint32_t i = 0; i < count; i++) {
-        int idx = sm_outfits_find(payload + (size_t)i * SM_UUID_SIZE);
-        if (idx >= 0) {
-            uint64_t mask = (uint64_t)1u << (idx & 63);
+        size_t idx = 0;
+        if (sm_outfits_find(outfits, payload + (size_t)i * SM_UUID_SIZE, &idx)) {
+            uint64_t mask = (uint64_t)1u << (idx & 63u);
             uint64_t *word = &seen[idx >> 6];
             if ((*word & mask) == 0) {
                 *word |= mask;
@@ -265,8 +267,36 @@ sm_err sm_unlock_inspect_buf(const uint8_t *data, size_t len,
             }
         }
     }
+    free(seen);
     if (out_before) *out_before = (size_t)count;
-    if (out_missing) *out_missing = SM_OUTFIT_COUNT - matched;
+    if (out_missing) *out_missing = total - matched;
+    return SM_OK;
+}
+
+sm_err sm_unlock_presence_buf(const sm_outfit_set *outfits,
+                              const uint8_t *data, size_t len,
+                              bool *present, size_t *out_present_count) {
+    if (!present) return SM_ERR_IO;
+    uint32_t count = 0;
+    sm_err err = validate_header(data, len, &count);
+    if (err != SM_OK) return err;
+
+    size_t total = sm_outfits_count(outfits);
+    if (!outfits || !outfits->bytes || total == 0) return SM_ERR_NO_OUTFITS;
+
+    for (size_t i = 0; i < total; i++) present[i] = false;
+    size_t matched = 0;
+    const uint8_t *payload = data + SM_UNLOCK_HEADER_SIZE;
+    for (uint32_t i = 0; i < count; i++) {
+        size_t idx = 0;
+        if (sm_outfits_find(outfits, payload + (size_t)i * SM_UUID_SIZE, &idx)) {
+            if (!present[idx]) {
+                present[idx] = true;
+                matched++;
+            }
+        }
+    }
+    if (out_present_count) *out_present_count = matched;
     return SM_OK;
 }
 

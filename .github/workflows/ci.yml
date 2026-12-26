@@ -24,3 +24,33 @@ jobs:
         run: |
           make linux
           make windows
+
+  arch-linux:
+    runs-on: ubuntu-latest
+    container: archlinux:base-devel
+    steps:
+      - name: Install container prerequisites
+        run: |
+          pacman -Syu --noconfirm
+          pacman -S --noconfirm --needed git nodejs
+
+      - uses: actions/checkout@v4
+
+      - name: Install Arch build dependencies
+        run: |
+          pacman -S --noconfirm --needed gtk3 pkgconf mingw-w64-gcc
+
+      - name: Verify compiler versions
+        run: |
+          gcc --version | head -1
+          x86_64-w64-mingw32-gcc --version | head -1
+
+      - name: Unit tests + ASan/UBSan
+        run: |
+          make test
+          make asan
+
+      - name: Build Linux & Windows
+        run: |
+          make linux
+          make windows

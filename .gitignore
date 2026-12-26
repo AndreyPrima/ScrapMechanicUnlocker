@@ -2,6 +2,7 @@
 sm-unlocker-linux
 sm-unlocker-windows.exe
 *.exe
+*.o
 build_test
 build_test_asan
 

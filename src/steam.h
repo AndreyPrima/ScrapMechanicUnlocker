@@ -1,6 +1,9 @@
 #ifndef SM_STEAM_H
 #define SM_STEAM_H
 
+#include "smerr.h"
+
+#include <stdbool.h>
 #include <stddef.h>
 
 #define SM_STEAM_APP_ID "387990"
@@ -13,7 +16,22 @@ typedef struct {
 
 void sm_path_list_free(sm_path_list *list);
 
-/* Returns candidate .../Scrap Mechanic/User directories (existing first, deduplicated). */
+/* Steam installation roots (not necessarily libraries themselves). */
+sm_path_list sm_steam_roots(void);
+
+/* Appends all "path" entries from a Steam libraryfolders.vdf file. */
+sm_err sm_steam_read_library_folders(const char *vdf_path, sm_path_list *out);
+
+/* Existing Steam library roots discovered from roots and libraryfolders.vdf. */
+sm_path_list sm_steam_libraries(void);
+
+/* survival_items.lua paths inside the supplied library roots. */
+sm_path_list sm_steam_find_game_files_in(const char *const *libraries, size_t n_libraries);
+
+/* Convenience wrapper over sm_steam_libraries(). */
+sm_path_list sm_steam_find_game_files(void);
+
+/* Candidate .../Scrap Mechanic/User directories (existing first, deduplicated). */
 sm_path_list sm_steam_user_dirs(void);
 
 /* Scans dirs for existing User_<id>/unlock regular files (sorted & deduplicated). */
