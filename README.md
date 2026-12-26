@@ -52,7 +52,7 @@ chmod +x sm-unlocker-linux
 
 ## Build from source
 
-Requires **GCC 14 or newer** with `-std=c23` support, and the Windows cross-compiler (`mingw-w64-gcc`, including `windres`) for Windows builds.
+Requires **GCC 13 or newer** with C23 support (the Makefile uses `-std=c23` on GCC 14+ and falls back to `-std=c2x` on GCC 13, e.g. packaged `gcc-mingw-w64` on Ubuntu), and the Windows cross-compiler (`mingw-w64-gcc`, including `windres`) for Windows builds.
 
 ### Arch Linux
 

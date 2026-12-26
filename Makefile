@@ -8,10 +8,13 @@ HDRS      := $(wildcard src/*.h)
 INCS      := $(wildcard src/*.inc)
 DEPS      := $(HDRS) $(INCS)
 
-CFLAGS_COMMON := -std=c23 -O2 -Wall -Wextra -Wpedantic
-CFLAGS_POSIX  := $(CFLAGS_COMMON) -D_XOPEN_SOURCE=700
+CC_STD    = $(if $(shell $(CC) -std=c23 -x c -E - </dev/null >/dev/null 2>&1 && echo 1),-std=c23,-std=c2x)
+WINCC_STD = $(if $(shell $(WINCC) -std=c23 -x c -E - </dev/null >/dev/null 2>&1 && echo 1),-std=c23,-std=c2x)
+
+CFLAGS_COMMON := -O2 -Wall -Wextra -Wpedantic
+CFLAGS_POSIX  = $(CC_STD) $(CFLAGS_COMMON) -D_XOPEN_SOURCE=700
 CFLAGS_ASAN   := -std=c23 -O1 -g -Wall -Wextra -Wpedantic -D_XOPEN_SOURCE=700                 -fsanitize=address,undefined
-CFLAGS_WIN    := $(CFLAGS_COMMON) -D_WIN32_WINNT=0x0601 -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN
+CFLAGS_WIN    = $(WINCC_STD) $(CFLAGS_COMMON) -D_WIN32_WINNT=0x0601 -DUNICODE -D_UNICODE -DWIN32_LEAN_AND_MEAN
 
 GTK_CFLAGS := $(shell pkg-config --cflags gtk+-3.0 2>/dev/null)
 GTK_LIBS   := $(shell pkg-config --libs gtk+-3.0 2>/dev/null)
