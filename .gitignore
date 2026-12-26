@@ -1,0 +1,10 @@
+# Binaries (build locally, or grab them from Releases)
+sm-unlocker-linux
+sm-unlocker-windows.exe
+*.exe
+build_test
+build_test_asan
+
+# Release staging / checksums
+/dist/
+sha256sums.txt
